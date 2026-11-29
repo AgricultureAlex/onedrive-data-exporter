@@ -1,174 +1,147 @@
 #!/usr/bin/env python3
-"""Download files that other people have shared with you. See README.md.
+"""Download files that other people shared with you. See README.md.
 
 Usage: python3 download_shared_with_me.py [output_folder] [options]
 
-Microsoft is retiring the "sharedWithMe" API (it stops returning data after
-November 2026), so there are three ways to find files:
-  --source list     the sharedWithMe API
-  --source search   Microsoft Search (work and school accounts only)
-  --links FILE      sharing links that you paste into a text file, one per line
-The default, --source auto, uses "list" and switches to "search" if "list"
-fails or returns nothing.
+SharePoint search is used to find items shared with your account by name. It
+does NOT necessarily find everything on the "Shared" page in OneDrive.
 """
-import argparse
-import base64
-import os
-import re
-import urllib.error
+import sys
 import urllib.parse
 
-from graph_common import GRAPH, NETWORK_ERRORS, Downloader, get_token, safe
+from common_args import parser, select
+from downloader import Downloader, File, local_path
+from sharepoint import Session
 
 
-def owner_of(item):
-    for source in (item.get("shared") or {}).get("owner"), item.get("createdBy"):
-        name = ((source or {}).get("user") or {}).get("displayName")
-        if name:
-            return name
-    return "unknown_owner"
-
-
-def download_shared_item(dl, item):
-    """Download one shared file or folder, grouped by owner."""
-    remote = item.get("remoteItem") or item
-    drive_id = (remote.get("parentReference") or {}).get("driveId")
-    item_id = remote.get("id")
-    name = remote.get("name") or item.get("name")
-    if not drive_id or not item_id:
-        dl.fail(name or "unnamed", "missing drive or item id")
-        return
-    base = os.path.join(dl.out, safe(owner_of(remote)))
-    if "folder" in remote:
-        dl.walk_folder(drive_id, item_id, dl.path_for(base, name, item_id))
-    else:
-        dl.download_file(drive_id, item_id, name, base)
-
-
-def from_list(dl, list_only):
-    items = list(dl.pages(f"{GRAPH}/me/drive/sharedWithMe?allowexternal=true"))
-    # A fixed order keeps the names of same-named items stable between runs.
-    items.sort(key=lambda i: (i.get("remoteItem") or i).get("id") or "")
-    if not items:
-        return False
-    print(f"sharedWithMe returned {len(items)} top-level item(s).")
-    print("The API is being retired, so this may be incomplete. Compare it with the Shared page "
-          "in OneDrive on the web.\n")
-    for item in items:
-        remote = item.get("remoteItem") or item
-        if list_only:
-            print(f"{owner_of(remote)}: {remote.get('name') or item.get('name')}")
-        else:
-            download_shared_item(dl, item)
-    return True
-
-
-def search_hits(dl):
-    """Yield every file that Microsoft Search says you can access."""
-    start, size = 0, 200
+def search(session, query):
+    start = 0
     while True:
-        body = {"requests": [{"entityTypes": ["driveItem"],
-                              "query": {"queryString": "isDocument=true"},
-                              "from": start, "size": size}]}
-        containers = dl.get_json(f"{GRAPH}/search/query", body)["value"][0]["hitsContainers"]
-        hits = containers[0].get("hits", []) if containers else []
-        yield from hits
-        if not hits or not containers[0].get("moreResultsAvailable"):
+        params = urllib.parse.urlencode({
+            "querytext": f"'{query}'", "rowlimit": 500, "startrow": start,
+            "trimduplicates": "false", "selectproperties": "'Path,IsDocument'"})
+        result = session.get_json(session.api("", "search/query?" + params))
+        relevant = (result.get("PrimaryQueryResult") or {}).get("RelevantResults")
+        if not relevant:
             return
-        start += len(hits)
+        rows = relevant["Table"]["Rows"]
+        for row in rows:
+            yield {cell["Key"]: cell["Value"] for cell in row["Cells"]}
+        start += len(rows)
+        if not rows or start >= relevant["TotalRows"]:
+            return
 
 
-def from_search(dl, list_only, include_sites):
-    own_drive = dl.get_json(f"{GRAPH}/me/drive")["id"]
-    found = {}
-    for hit in search_hits(dl):
-        resource = hit.get("resource") or {}
-        drive_id = (resource.get("parentReference") or {}).get("driveId")
-        item_id = resource.get("id") or hit.get("hitId")
-        url = urllib.parse.unquote(resource.get("webUrl") or "")
-        personal = re.search(r"-my\.sharepoint\.[a-z]+/(?:.*?/)?personal/([^/?]+)", url)
-        if not drive_id or not item_id or drive_id == own_drive:
-            continue
-        if not personal and not include_sites:
-            continue
-        site = re.search(r"/(?:sites|teams)/([^/?]+)", url)
-        group = personal.group(1) if personal else (site.group(1) if site else "other_sites")
-        found[(drive_id, item_id)] = (group, resource.get("name"))
+class Finder:
+    """Turns search results into a list of files, opening shared folders."""
 
-    print(f"Search found {len(found)} file(s) in "
-          + ("other people's OneDrives and SharePoint sites." if include_sites
-             else "other people's OneDrives."))
-    print("Search shows what you can access, which is not exactly your Shared with me list.\n")
-    for (drive_id, item_id), (group, name) in sorted(found.items()):
-        if list_only:
-            print(f"{group}: {name}")
-            continue
+    def __init__(self, session, out):
+        self.session, self.out = session, out
+        self.files = {}  # (host, path) -> File
+        self.problems = []
+
+    def add(self, host, site, path, size):
+        # /personal/<owner>/Documents/... is saved as <owner>/Documents/...
+        parts = path.strip("/").split("/")
+        if parts[0].lower() in ("personal", "sites", "teams"):
+            parts = parts[1:]
+        self.files[(host, path)] = File(host, site, path, size, local_path(self.out, *parts))
+
+    def walk(self, host, site, path):
+        base = "web/GetFolderByServerRelativePath(decodedurl=@f)"
         try:
-            meta = dl.get_json(f"{GRAPH}/drives/{drive_id}/items/{item_id}")
-        except (urllib.error.HTTPError,) + NETWORK_ERRORS as e:
-            dl.fail(f"{group}/{name}", e)
-            continue
-        # Recreate the owner's folder structure when Graph tells us what it is.
-        path = (meta.get("parentReference") or {}).get("path") or ""
-        parents = urllib.parse.unquote(path.partition("root:")[2]).split("/")
-        folder = os.path.join(dl.out, safe(group), *(safe(p) for p in parents if p))
-        dl.download_file(drive_id, item_id, meta.get("name") or name, folder, meta)
+            files = list(self.session.values(self.session.api(
+                site, base + "/Files?$select=ServerRelativeUrl,Length", path, host)))
+            folders = list(self.session.values(self.session.api(
+                site, base + "/Folders?$select=ServerRelativeUrl,Name", path, host)))
+        except Exception as e:
+            self.problems.append(f"FAILED to open folder: {path} ({e})")
+            return
+        print(f"folder: {path} ({len(files)} files, {len(folders)} subfolders)", flush=True)
+        for file in files:
+            self.add(host, site, file["ServerRelativeUrl"], int(file["Length"]))
+        for folder in folders:
+            if folder["Name"] != "Forms":  # SharePoint's internal pages
+                self.walk(host, site, folder["ServerRelativeUrl"])
 
-
-def from_links(dl, links_file, list_only):
-    with open(links_file, encoding="utf-8-sig") as f:
-        links = [line.strip() for line in f if line.strip() and not line.startswith("#")]
-    for link in links:
-        share_id = "u!" + base64.urlsafe_b64encode(link.encode("utf-8")).decode().rstrip("=")
-        try:
-            item = dl.get_json(f"{GRAPH}/shares/{share_id}/driveItem")
-        except (urllib.error.HTTPError,) + NETWORK_ERRORS as e:
-            dl.fail(link, e)
-            continue
-        if list_only:
-            print(f"{owner_of(item)}: {item.get('name')}")
+    def resolve(self, url, is_document):
+        """Handle one result: a file, a folder, or a "DispForm.aspx?ID=n" placeholder."""
+        parts = urllib.parse.urlsplit(url)
+        host, path = parts.netloc.lower(), urllib.parse.unquote(parts.path)
+        site = "/".join(path.split("/")[:3])
+        session = self.session
+        if path.endswith("/DispForm.aspx"):
+            item_id = int(urllib.parse.parse_qs(parts.query)["ID"][0])
+            library = path[:path.index("/Forms/DispForm.aspx")]
+            item = session.get_json(session.api(
+                site, f"web/GetList(@f)/items({item_id})"
+                      "?$select=FileRef,FSObjType,File/Length&$expand=File", library, host))
+            if str(item["FSObjType"]) == "1":
+                self.walk(host, site, item["FileRef"])
+            else:
+                self.add(host, site, item["FileRef"], int(item["File"]["Length"]))
+        elif is_document:
+            # "#" is part of a file name here, not a URL fragment.
+            path = urllib.parse.unquote(url.split(host, 1)[-1]) if "#" in url else path
+            info = session.get_json(session.api(
+                site, "web/GetFileByServerRelativePath(decodedurl=@f)?$select=Length", path, host))
+            self.add(host, site, path, int(info["Length"]))
         else:
-            download_shared_item(dl, item)
+            self.walk(host, site, path)
 
 
 def main():
-    parser = argparse.ArgumentParser(description="Download files shared with you in OneDrive.")
-    parser.add_argument("out", nargs="?", default="Shared_with_me", help="output folder")
-    how = parser.add_mutually_exclusive_group()
-    how.add_argument("--source", choices=("auto", "list", "search"), default="auto",
-                     help="how to find shared files (default: auto)")
-    how.add_argument("--links", metavar="FILE", help="download the sharing links in this file")
-    parser.add_argument("--list-only", action="store_true",
-                        help="show what was found without downloading")
-    parser.add_argument("--include-sites", action="store_true",
-                        help="with search, also include SharePoint and Teams site files")
-    args = parser.parse_args()
+    p = parser("Download files shared with you in OneDrive.", "Shared_with_me")
+    p.add_argument("--user", metavar="ID",
+                   help="your sign-in name without @domain (detected automatically)")
+    p.add_argument("--also-search", action="append", default=[], metavar="NAME",
+                   help="also match this name in sharing details, such as your last name; "
+                        "this may include things not shared with you directly")
+    args = p.parse_args()
 
-    dl = Downloader(get_token(), args.out)
-    try:
-        if args.links:
-            from_links(dl, args.links, args.list_only)
-            return
-        if args.source != "search":
-            try:
-                if from_list(dl, args.list_only):
-                    return
-                print("sharedWithMe returned nothing.")
-            except (urllib.error.HTTPError,) + NETWORK_ERRORS as e:
-                if args.source == "list":
-                    raise
-                print("sharedWithMe failed:", e)
-            if args.source == "list":
-                return
-            print("Switching to Microsoft Search.\n")
+    session = Session(args.cookies)
+    my_site = session.my_site()
+    user = args.user
+    if not user:
+        me = session.get_json(session.api(my_site, "web/currentuser?$select=Email,LoginName"))
+        user = (me.get("Email") or me.get("LoginName", "").split("|")[-1]).split("@")[0]
+    if not user:
+        sys.exit("Could not detect your sign-in name. Pass it with --user.")
+
+    results = {}
+    for term in [user] + args.also_search:
+        term = term.replace("'", "").replace('"', "")
+        for row in search(session, f'SharedWithUsersOWSUSER:"{term}"'):
+            results[row["Path"]] = str(row.get("IsDocument")).lower() == "true"
+    mine = f"https://{session.host}{my_site}/".lower()
+    results = {url: doc for url, doc in results.items()
+               if not urllib.parse.unquote(url).lower().startswith(mine)}
+    print(f"Search matched {len(results)} item(s) shared with '{user}'.\n")
+
+    finder = Finder(session, args.out)
+    for url, is_document in sorted(results.items()):
         try:
-            from_search(dl, args.list_only, args.include_sites)
-        except urllib.error.HTTPError as e:
-            dl.fail("Microsoft Search", f"{e} (it does not work with personal accounts; "
-                                        "try --links instead)")
-    finally:
-        dl.finish()
+            finder.resolve(url, is_document)
+        except Exception as e:
+            finder.problems.append(f"FAILED to look up: {url} ({e})")
+
+    files = select(list(finder.files.values()), args.first, args.skip)
+    print(f"\n{len(files)} files, {sum(f.size for f in files) / 1e9:.2f} GB")
+    print("This may not be everything. Compare it with the Shared page in OneDrive.")
+    downloader = Downloader(session, args.workers)
+    downloader.problems.extend(finder.problems)
+    if args.list_only:
+        for file in sorted(files, key=lambda f: f.path):
+            print(f"{file.size / 1e6:10.1f} MB  {file.path}")
+        for problem in finder.problems:
+            print(problem)
+        return 0
+    downloader.run(files)
+    return downloader.report(args.out, files)
 
 
 if __name__ == "__main__":
-    main()
+    try:
+        sys.exit(main())
+    except KeyboardInterrupt:
+        sys.exit("\nStopped. Run the same command again to resume.")

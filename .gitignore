@@ -1,9 +1,9 @@
 # Downloaded files and personal data: never commit these
 My_Drive/
 Shared_with_me/
-Shared_search/
 failed.txt
-links.txt
+*.partial
+*.state
 .env
 
 # Python and IDE files
