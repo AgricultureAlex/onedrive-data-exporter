@@ -1,0 +1,16 @@
+# Downloaded files and personal data: never commit these
+My_Drive/
+Shared_with_me/
+failed.txt
+*.partial
+*.state
+.env
+
+# Python and IDE files
+__pycache__/
+.venv/
+.idea/
+*.iml
+
+# Browser session cookies: never commit these
+*cookies*.txt
