@@ -1,3 +1,5 @@
+\* Currently unstable \*
+
 # OneDrive Data Exporter
 
 Save your work or school OneDrive before your account is deleted, for example after you graduate.
